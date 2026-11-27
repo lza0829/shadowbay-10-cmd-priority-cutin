@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -6,6 +7,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接, 预置目录
+from app.modules import 指令优先级插队 as 插队
 from app.seed import 现在
 
 api = APIRouter()
@@ -166,15 +168,29 @@ def 列指令():
     return rows
 
 
+@api.get("/优先级枚举")
+def 优先级枚举():
+    return 插队.枚举视图()
+
+
+def _规范优先级或400(值: str | None) -> str:
+    try:
+        return 插队.规范优先级(值)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 class 指令入(BaseModel):
     设备键: str
     动作: str
     载荷: dict = Field(default_factory=dict)
     凭证指纹: str | None = None
+    优先级: str | None = None
 
 
 @api.post("/指令廊/下发")
 def 下发指令(body: 指令入):
+    优先级 = _规范优先级或400(body.优先级)
     c = 连接()
     设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
     if not 设备:
@@ -185,14 +201,15 @@ def 下发指令(body: 指令入):
     令号 = "CMD-" + uuid.uuid4().hex[:10]
     if 指纹 != 设备["凭证指纹"]:
         c.execute(
-            "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明) "
-            "VALUES(?,?,?,?,'拒令',?,?,?,?)",
+            "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,优先级,下发时,闭环时,说明) "
+            "VALUES(?,?,?,?,'拒令',?,?,?,?,?)",
             (
                 令号,
                 body.设备键,
                 body.动作,
                 json.dumps(body.载荷, ensure_ascii=False),
                 指纹,
+                优先级,
                 ts,
                 ts,
                 "凭证指纹与在册不符",
@@ -200,35 +217,71 @@ def 下发指令(body: 指令入):
         )
         c.commit()
         c.close()
-        return {"令号": 令号, "状态": "拒令", "说明": "凭证指纹与在册不符"}
+        return {"令号": 令号, "状态": "拒令", "优先级": 优先级, "说明": "凭证指纹与在册不符"}
 
     if 设备["在线"] == "离线":
         c.execute(
-            "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,说明) "
-            "VALUES(?,?,?,?,'在途',?,?,'离线积压')",
-            (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts),
+            "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,优先级,下发时,说明) "
+            "VALUES(?,?,?,?,'在途',?,?,?,'离线积压')",
+            (
+                令号,
+                body.设备键,
+                body.动作,
+                json.dumps(body.载荷, ensure_ascii=False),
+                指纹,
+                优先级,
+                ts,
+            ),
         )
-        序 = c.execute(
-            "SELECT COALESCE(MAX(序),0)+1 n FROM 补投条 WHERE 设备键=? AND 状态='积压'",
-            (body.设备键,),
-        ).fetchone()["n"]
+        序, 调度序 = 插队.新条序(c, body.设备键)
         条号 = "Q-" + uuid.uuid4().hex[:10]
-        c.execute(
-            "INSERT INTO 补投条(条号,设备键,令号,序,状态,入条时) VALUES(?,?,?,?,'积压',?)",
-            (条号, body.设备键, 令号, 序, ts),
-        )
-        c.commit()
+        try:
+            c.execute(
+                "INSERT INTO 补投条(条号,设备键,令号,序,优先级,调度序,状态,入条时) "
+                "VALUES(?,?,?,?,?,?,'积压',?)",
+                (条号, body.设备键, 令号, 序, 优先级, 调度序, ts),
+            )
+            c.commit()
+        except sqlite3.IntegrityError as e:
+            c.rollback()
+            c.close()
+            raise HTTPException(409, f"同序不得双令：并发写序相撞，已失败闭（{e}）") from e
+        预览 = 插队.预览(c, body.设备键, 在线=False)
         c.close()
-        return {"令号": 令号, "状态": "在途", "说明": "离线积压", "条号": 条号}
+        return {
+            "令号": 令号,
+            "状态": "在途",
+            "优先级": 优先级,
+            "说明": "离线积压",
+            "条号": 条号,
+            "序": 序,
+            "调度版本": 预览["调度版本"],
+            "补投顺序": 预览["补投顺序"],
+        }
 
     c.execute(
-        "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明) "
-        "VALUES(?,?,?,?,'送达',?,?,?,'在线直达')",
-        (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts, ts),
+        "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,优先级,下发时,闭环时,说明) "
+        "VALUES(?,?,?,?,'送达',?,?,?,?,'在线直达')",
+        (
+            令号,
+            body.设备键,
+            body.动作,
+            json.dumps(body.载荷, ensure_ascii=False),
+            指纹,
+            优先级,
+            ts,
+            ts,
+        ),
     )
     c.commit()
     c.close()
-    return {"令号": 令号, "状态": "送达", "说明": "在线直达"}
+    return {
+        "令号": 令号,
+        "状态": "送达",
+        "优先级": 优先级,
+        "说明": "在线直达",
+        "在线直达豁免": "在线直达不经过积压队列，忽略积压序；豁免原因：设备在线，无积压可插队",
+    }
 
 
 @api.get("/补投条")
@@ -237,6 +290,79 @@ def 列补投():
     rows = [行(r) for r in c.execute("SELECT * FROM 补投条 ORDER BY 设备键, 序").fetchall()]
     c.close()
     return rows
+
+
+@api.get("/补投条/调度")
+def 补投调度(设备键: str):
+    """调度口：返回补投顺序令号列表、优先级、valid；FIFO 序并列便于两套结局对照。"""
+    c = 连接()
+    设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (设备键,)).fetchone()
+    if not 设备:
+        c.close()
+        raise HTTPException(400, "设备不在册")
+    结果 = 插队.预览(c, 设备键, 在线=设备["在线"] == "在线")
+    c.close()
+    return 结果
+
+
+class 改优先级入(BaseModel):
+    设备键: str
+    条号: str
+    优先级: str
+    期望调度版本: str | None = None
+
+
+@api.post("/补投条/优先级")
+def 改补投优先级(body: 改优先级入):
+    优先级 = _规范优先级或400(body.优先级)
+    c = 连接()
+    try:
+        try:
+            with 插队.写事务(c):
+                结果 = 插队.改优先级(
+                    c, body.设备键, body.条号, 优先级, body.期望调度版本
+                )
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from e
+        except 插队.缺调度版本 as e:
+            raise HTTPException(428, str(e)) from e
+        except 插队.调度冲突 as e:
+            raise HTTPException(409, str(e)) from e
+        结果["调度版本"] = 插队.调度版本(c, body.设备键)
+        结果["补投顺序"] = 插队.预览(c, body.设备键, 在线=False)["补投顺序"]
+        return 结果
+    finally:
+        c.close()
+
+
+class 重排入(BaseModel):
+    设备键: str
+    优先级: str
+    条号顺序: list[str]
+    期望调度版本: str | None = None
+
+
+@api.post("/补投条/重排")
+def 重排补投(body: 重排入):
+    优先级 = _规范优先级或400(body.优先级)
+    c = 连接()
+    try:
+        try:
+            with 插队.写事务(c):
+                结果 = 插队.重排(
+                    c, body.设备键, 优先级, body.条号顺序, body.期望调度版本
+                )
+        except 插队.缺调度版本 as e:
+            raise HTTPException(428, str(e)) from e
+        except 插队.调度冲突 as e:
+            raise HTTPException(409, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        结果["调度版本"] = 插队.调度版本(c, body.设备键)
+        结果["补投顺序"] = 插队.预览(c, body.设备键, 在线=False)["补投顺序"]
+        return 结果
+    finally:
+        c.close()
 
 
 class 断线入(BaseModel):
@@ -256,33 +382,60 @@ def 断线(body: 断线入):
     return {"ok": True, "在线": "离线"}
 
 
+class 重连入(BaseModel):
+    设备键: str
+    期望调度版本: str | None = None
+
+
 @api.post("/设备册/重连补投")
-def 重连补投(body: 断线入):
+def 重连补投(body: 重连入):
     c = 连接()
     设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
     if not 设备:
         c.close()
         raise HTTPException(400, "设备不在册")
-    ts = 现在()
-    c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
-    条们 = c.execute(
-        "SELECT * FROM 补投条 WHERE 设备键=? AND 状态='积压' ORDER BY 序",
-        (body.设备键,),
-    ).fetchall()
-    完成 = []
-    for 条 in 条们:
-        c.execute(
-            "UPDATE 补投条 SET 状态='已补', 补投时=? WHERE 条号=?",
-            (ts, 条["条号"]),
-        )
-        c.execute(
-            "UPDATE 指令廊 SET 状态='送达', 闭环时=?, 说明='重连补投' WHERE 令号=? AND 状态='在途'",
-            (ts, 条["令号"]),
-        )
-        完成.append(条["令号"])
-    c.commit()
-    c.close()
-    return {"ok": True, "补投数": len(完成), "令号": 完成}
+    try:
+        with 插队.写事务(c):
+            try:
+                条们 = 插队.领取补投(c, body.设备键, body.期望调度版本)
+            except 插队.调度冲突 as e:
+                raise HTTPException(409, str(e)) from e
+            ts = 现在()
+            c.execute(
+                "UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键)
+            )
+            完成 = []
+            for 条 in 条们:
+                # 条件翻转：并发下已非积压则跳过，不重复补投。
+                if c.execute(
+                    "UPDATE 补投条 SET 状态='已补', 补投时=? "
+                    "WHERE 条号=? AND 状态='积压'",
+                    (ts, 条["条号"]),
+                ).rowcount != 1:
+                    continue
+                c.execute(
+                    "UPDATE 指令廊 SET 状态='送达', 闭环时=?, 说明='重连补投' "
+                    "WHERE 令号=? AND 状态='在途'",
+                    (ts, 条["令号"]),
+                )
+                完成.append(
+                    {
+                        "令号": 条["令号"],
+                        "优先级": 条["优先级"],
+                        "序": 条["序"],
+                        "补投位": len(完成) + 1,
+                    }
+                )
+        return {
+            "ok": True,
+            "策略": 插队.策略,
+            "补投数": len(完成),
+            "令号": [x["令号"] for x in 完成],
+            "补投顺序": 完成,
+            "首达令": 完成[0]["令号"] if 完成 else None,
+        }
+    finally:
+        c.close()
 
 
 @api.get("/凭证轮")
@@ -399,6 +552,32 @@ def 演示下发():
     return 下发指令(指令入(**data))
 
 
+@api.post("/演示/优先级插队")
+def 演示优先级插队():
+    """先积压低优先、再积压高优先、重连后首达高优先令（区别于 FIFO 钉死）。"""
+    设备 = _读预置("预置设备")
+    写设备(设备入(**设备))
+    键 = 设备["设备键"]
+    断线(断线入(设备键=键))
+    低 = _读预置("预置低优先令")
+    高 = _读预置("预置高优先令")
+    低回 = 下发指令(指令入(设备键=键, **低))
+    高回 = 下发指令(指令入(设备键=键, **高))
+    预览 = 补投调度(设备键=键)
+    补 = 重连补投(重连入(设备键=键))
+    return {
+        "ok": True,
+        "策略": 插队.策略,
+        "FIFO策略若启用首达": 预览["FIFO序"][0]["令号"] if 预览["FIFO序"] else None,
+        "低优先": 低回,
+        "高优先": 高回,
+        "补投前预览": 预览,
+        "补投": 补,
+        "插队首达令": 补["首达令"],
+        "高优先令号": 高回["令号"],
+    }
+
+
 @api.post("/演示/对影闭环")
 def 演示对影闭环():
     """0-1：入册 → 期望/上报对齐 → 在线送达 → 断线积压 → 重连补投 → 轮换后旧证拒令。"""
@@ -412,7 +591,7 @@ def 演示对影闭环():
     积压 = 下发指令(
         指令入(设备键=键, 动作="重启模组", 载荷={"delay_sec": 3})
     )
-    补 = 重连补投(断线入(设备键=键))
+    补 = 重连补投(重连入(设备键=键))
     轮 = 轮换凭证(轮换入(设备键=键, 新指纹="fp-rotated-01"))
     拒 = 下发指令(
         指令入(
